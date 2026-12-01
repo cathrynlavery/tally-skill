@@ -350,7 +350,8 @@ def _request_with_retry(
                 _parse_error_message(exc.code, body_text),
                 http_status=exc.code,
                 fix=(
-                    "Check TALLY_API_KEY. A key stops working when its creator leaves the organization "
+                    "Check that TALLY_API_KEY is valid and can access this resource. "
+                    "A key also stops working when its creator leaves the organization "
                     "it was created in; create a new key in that organization."
                     if exc.code == 401
                     else "Check command arguments and verify access to the targeted form/workspace."
@@ -1483,6 +1484,9 @@ def cmd_webhook_update(args: argparse.Namespace, command: str) -> None:
     if current is None:
         raise CliError("Webhook not found", fix="Use tally webhook list --all to find the webhook ID.")
     body = {key: current[key] for key in ("url", "eventTypes", "isEnabled")}
+    for key in ("signingSecret", "httpHeaders"):
+        if current.get(key) is not None:
+            body[key] = current[key]
     if args.url is not None:
         body["url"] = args.url
     if args.is_enabled is not None:

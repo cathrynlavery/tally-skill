@@ -80,9 +80,12 @@ class TallyCompatibilityTests(unittest.TestCase):
                         tally._request_with_retry("GET", "/users/me")
                 self.assertEqual(caught.exception.http_status, status)
                 if status == 401:
-                    self.assertIn("Check TALLY_API_KEY", caught.exception.fix)
-                    self.assertIn("creator leaves the organization it was created in", caught.exception.fix)
-                    self.assertIn("create a new key in that organization", caught.exception.fix)
+                    self.assertEqual(
+                        caught.exception.fix,
+                        "Check that TALLY_API_KEY is valid and can access this resource. "
+                        "A key also stops working when its creator leaves the organization "
+                        "it was created in; create a new key in that organization.",
+                    )
                 else:
                     self.assertEqual(
                         caught.exception.fix,
@@ -280,7 +283,7 @@ class TallyEndpointTests(unittest.TestCase):
         ):
             with self.subTest(flags=flags), patch.dict(os.environ, {"TALLY_TEST_SECRET": "new"}):
                 payload, request = self.run_command("webhook update --id h " + flags, [{"webhooks": [{"id": "other"}], "hasMore": True}, {"webhooks": [current], "hasMore": False}, current])
-                body = {key: current[key] for key in ("url", "eventTypes", "isEnabled")}
+                body = {key: current[key] for key in ("url", "eventTypes", "isEnabled", "signingSecret", "httpHeaders")}
                 body.update(changes)
                 self.assertEqual(request.call_args_list, [
                     call("GET", "/webhooks", params={"page": 1}),
@@ -289,6 +292,32 @@ class TallyEndpointTests(unittest.TestCase):
                 ])
                 self.assertEqual(payload["result"]["webhook"]["signingSecret"], "[redacted]")
                 self.assertEqual(payload["result"]["webhook"]["httpHeaders"][0]["value"], "[redacted]")
+
+    def test_webhook_update_preserves_credentials_and_redacts_output(self) -> None:
+        current = {
+            "id": "h", "url": "https://example.com", "eventTypes": ["FORM_RESPONSE"],
+            "isEnabled": True, "signingSecret": "existing-secret",
+            "httpHeaders": [{"name": "Authorization", "value": "existing-credential"}],
+        }
+        for flags, expected_secret in (
+            ("--disable", "existing-secret"),
+            ("--disable --signing-secret-env TALLY_TEST_SECRET", "replacement-secret"),
+        ):
+            with self.subTest(flags=flags), patch.dict(os.environ, {"TALLY_TEST_SECRET": "replacement-secret"}), \
+                    patch.object(tally, "_paginate_by_page", return_value={"webhooks": [current]}) as paginate:
+                updated = {**current, "isEnabled": False, "signingSecret": expected_secret}
+                payload, request = self.run_command("webhook update --id h " + flags, [updated])
+                paginate.assert_called_once_with(method="GET", path="/webhooks", params={}, items_key="webhooks")
+                request.assert_called_once_with(
+                    "PATCH", "/webhooks/h", body={key: value for key, value in updated.items() if key != "id"},
+                )
+                webhook = payload["result"]["webhook"]
+                self.assertEqual(webhook["signingSecret"], "[redacted]")
+                self.assertEqual(webhook["httpHeaders"], [{"name": "Authorization", "value": "[redacted]"}])
+                for value in ("existing-secret", "replacement-secret", "existing-credential"):
+                    self.assertNotIn(value, json.dumps(payload))
+                self.assertEqual(current["signingSecret"], "existing-secret")
+                self.assertEqual(current["httpHeaders"][0]["value"], "existing-credential")
 
     def test_webhook_update_not_found(self) -> None:
         args = self.parser.parse_args(["webhook", "update", "--id", "missing", "--disable"])
