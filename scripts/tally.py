@@ -22,13 +22,14 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 API_BASE = "https://api.tally.so"
-API_VERSION = "2025-05-30"
+# Newest accepted version as of 2026-12-01; later changelog entries are unversioned.
+API_VERSION = "2026-08-04"
 MAX_RETRIES = 4
 MAX_ALL_PAGES = 200
 TRANSIENT_HTTP = {408, 425, 429, 500, 502, 503, 504}
 FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
-FORM_STATUSES = ("BLANK", "DRAFT", "PUBLISHED", "DELETED")
+FORM_STATUSES = ("BLANK", "DRAFT", "PUBLISHED")
 SUBMISSION_FILTERS = ("all", "completed", "partial")
 FIELD_TYPE_TO_BLOCK = {
     "text": "INPUT_TEXT",
@@ -140,7 +141,29 @@ def _redact(key: str) -> str:
     return f"{key[:4]}...{key[-2:]}"
 
 
+def _load_dotenv(path: Optional[pathlib.Path] = None) -> None:
+    if path is None:
+        path = pathlib.Path(__file__).resolve().parent.parent / ".env"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return
+
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if not key:
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
 def _token_from_env() -> Optional[str]:
+    _load_dotenv()
     candidate = os.environ.get("TALLY_API_KEY", "").strip()
     return candidate or None
 
@@ -148,7 +171,7 @@ def _token_from_env() -> Optional[str]:
 def _token_from_op() -> Optional[str]:
     try:
         result = subprocess.run(
-            ["op", "read", "op://Development/Tally API/credential"],
+            ["op", "read", os.environ.get("TALLY_OP_REF", "op://Development/Tally API/credential")],
             capture_output=True,
             text=True,
             timeout=5,
@@ -183,7 +206,10 @@ def _auth_status() -> Dict[str, Any]:
             "configured": False,
             "source": "none",
             "api_key_preview": None,
-            "hint": "Set TALLY_API_KEY or store in 1Password at op://Development/Tally API/credential",
+            "hint": (
+                "Set TALLY_API_KEY or store in 1Password at op://Development/Tally API/credential "
+                "(override with TALLY_OP_REF)"
+            ),
         }
     token, source = found
     return {
@@ -205,7 +231,7 @@ def _get_token() -> Tuple[str, str]:
             "Missing TALLY_API_KEY",
             fix=(
                 "Set it with: export TALLY_API_KEY='tly-xxxx' "
-                "or store in 1Password at op://Development/Tally API/credential"
+                "or store in 1Password at op://Development/Tally API/credential (override with TALLY_OP_REF)"
             ),
             next_actions=[
                 _next_action("tally", "Inspect auth status and available commands"),
@@ -322,7 +348,12 @@ def _request_with_retry(
             raise CliError(
                 _parse_error_message(exc.code, body_text),
                 http_status=exc.code,
-                fix="Check command arguments and verify access to the targeted form/workspace.",
+                fix=(
+                    "Check TALLY_API_KEY. A key stops working when its creator leaves the organization "
+                    "it was created in; create a new key in that organization."
+                    if exc.code == 401
+                    else "Check command arguments and verify access to the targeted form/workspace."
+                ),
                 retryable=exc.code in TRANSIENT_HTTP,
                 request_id=request_id,
             ) from exc
@@ -561,7 +592,7 @@ def _expand_simplified_block(block: Dict[str, Any]) -> List[Dict[str, Any]]:
             "uuid": str(uuid.uuid4()),
             "type": "HEADING_3",
             "groupUuid": group_uuid,
-            "groupType": "TEXT",
+            "groupType": "HEADING_3",
             "payload": {"safeHTMLSchema": _safe_html_schema(text)},
         }]
 
