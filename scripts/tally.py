@@ -31,6 +31,7 @@ FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 FORM_STATUSES = ("BLANK", "DRAFT", "PUBLISHED")
 SUBMISSION_FILTERS = ("all", "completed", "partial")
+ANALYTICS_PERIODS = ("today", "yesterday", "24h", "7d", "30d", "3m", "6m", "12m", "all")
 FIELD_TYPE_TO_BLOCK = {
     "text": "INPUT_TEXT",
     "email": "INPUT_EMAIL",
@@ -281,7 +282,7 @@ def _request_with_retry(
     params: Optional[Dict[str, Any]] = None,
     body: Optional[Dict[str, Any]] = None,
     max_retries: int = MAX_RETRIES,
-) -> Tuple[Dict[str, Any], Optional[str]]:
+) -> Tuple[Any, Optional[str]]:
     token, _ = _get_token()
 
     query_params: Dict[str, Any] = {}
@@ -400,6 +401,11 @@ def _redact_signing_secret(obj: Any) -> Any:
         for key, value in obj.items():
             if key == "signingSecret" and value is not None:
                 clean[key] = "[redacted]"
+            elif key == "httpHeaders" and isinstance(value, list):
+                clean[key] = [
+                    {**_redact_signing_secret(header), "value": "[redacted]"}
+                    for header in value
+                ]
             else:
                 clean[key] = _redact_signing_secret(value)
         return clean
@@ -690,6 +696,16 @@ def _preprocess_blocks(raw_blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     return expanded
 
 
+def _validate_block_uuids(blocks: List[Dict[str, Any]]) -> None:
+    seen = set()
+    for block in blocks:
+        block_uuid = block.get("uuid")
+        if block_uuid is not None:
+            if block_uuid in seen:
+                raise CliError(f"Duplicate block uuid: {block_uuid}")
+            seen.add(block_uuid)
+
+
 def _load_blocks_file(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     file_path = _safe_read_path(path, "--blocks-file")
     try:
@@ -923,6 +939,7 @@ def cmd_index(_args: argparse.Namespace, command: str) -> None:
                 "tally form create --blocks-file <path>",
                 "tally form create-simple --name \"Contact\" --fields \"name=text,email=email\"",
                 "tally form update --id <formId>",
+                "tally form save-draft --id <formId> --blocks-file <path>",
                 "tally form delete --id <formId>",
                 "tally form questions --id <formId>",
             ],
@@ -935,6 +952,7 @@ def cmd_index(_args: argparse.Namespace, command: str) -> None:
             "webhooks": [
                 "tally webhook create --form-id <formId> --url <url>",
                 "tally webhook list",
+                "tally webhook update --id <webhookId> --url <url>",
                 "tally webhook delete --id <webhookId>",
                 "tally webhook events --id <webhookId>",
                 "tally webhook retry --id <webhookId> --event-id <eventId>",
@@ -942,6 +960,26 @@ def cmd_index(_args: argparse.Namespace, command: str) -> None:
             "workspaces": [
                 "tally workspace list",
                 "tally workspace get --id <workspaceId>",
+                "tally workspace create --name <name>",
+                "tally workspace update --id <workspaceId> --name <name>",
+                "tally workspace delete --id <workspaceId>",
+            ],
+            "analytics": [
+                f"tally analytics {kind} --form-id <formId>"
+                for kind in ("metrics", "visits", "submissions", "dimensions", "drop-off")
+            ],
+            "folders": [
+                "tally folder list --workspace-id <workspaceId>",
+                "tally folder create --workspace-id <workspaceId> --name <name>",
+                "tally folder update --workspace-id <workspaceId> --id <folderId> --name <name>",
+                "tally folder delete --workspace-id <workspaceId> --id <folderId>",
+            ],
+            "organization": [
+                "tally org users",
+                "tally org invites",
+                "tally org remove-user --user-id <userId>",
+                "tally org invite --email <email> --workspace-id <workspaceId>",
+                "tally org cancel-invite --id <inviteId>",
             ],
         },
     }
@@ -1061,6 +1099,7 @@ def cmd_form_get(args: argparse.Namespace, command: str) -> None:
 
 def cmd_form_create(args: argparse.Namespace, command: str) -> None:
     blocks, meta = _load_blocks_file(args.blocks_file)
+    _validate_block_uuids(blocks)
 
     body: Dict[str, Any] = dict(meta)
     body["blocks"] = blocks
@@ -1072,6 +1111,10 @@ def cmd_form_create(args: argparse.Namespace, command: str) -> None:
 
     if args.workspace_id:
         body["workspaceId"] = args.workspace_id
+    if args.folder_id is not None:
+        body["folderId"] = args.folder_id
+    if args.template_id is not None:
+        body["templateId"] = args.template_id
 
     created, _ = _request_with_retry("POST", "/forms", body=body)
     form_id = created.get("id", "<form-id>")
@@ -1093,6 +1136,7 @@ def cmd_form_create_simple(args: argparse.Namespace, command: str) -> None:
     parsed_fields = _parse_simple_fields(args.fields)
     form_name = args.name.strip() if args.name and args.name.strip() else "Untitled Form"
     blocks = _build_simple_form_blocks(form_name, parsed_fields)
+    _validate_block_uuids(blocks)
 
     body: Dict[str, Any] = {
         "status": args.status,
@@ -1100,6 +1144,8 @@ def cmd_form_create_simple(args: argparse.Namespace, command: str) -> None:
     }
     if args.workspace_id:
         body["workspaceId"] = args.workspace_id
+    if args.folder_id is not None:
+        body["folderId"] = args.folder_id
 
     created, _ = _request_with_retry("POST", "/forms", body=body)
     form_id = created.get("id", "<form-id>")
@@ -1130,6 +1176,7 @@ def cmd_form_update(args: argparse.Namespace, command: str) -> None:
         body["status"] = args.status
     if args.blocks_file:
         blocks, _ = _load_blocks_file(args.blocks_file)
+        _validate_block_uuids(blocks)
         body["blocks"] = blocks
 
     if not body:
@@ -1145,6 +1192,26 @@ def cmd_form_update(args: argparse.Namespace, command: str) -> None:
         next_actions=[
             _next_action(f"tally form get --id {args.id}", "Confirm the updated form details"),
             _next_action(f"tally form questions --id {args.id}", "Review form questions"),
+        ],
+    )
+
+
+def cmd_form_save_draft(args: argparse.Namespace, command: str) -> None:
+    blocks, meta = _load_blocks_file(args.blocks_file)
+    _validate_block_uuids(blocks)
+    body: Dict[str, Any] = {"blocks": blocks}
+    if "settings" in meta:
+        body["settings"] = meta["settings"]
+    updated, _ = _request_with_retry("PATCH", f"/forms/{args.id}/blocks", body=body)
+    ok(
+        command,
+        {"form": updated},
+        next_actions=[
+            _next_action(
+                f"tally form update --id {args.id} --status PUBLISHED",
+                "Publish the saved draft blocks",
+            ),
+            _next_action(f"tally form get --id {args.id}", "Inspect the saved draft"),
         ],
     )
 
@@ -1359,6 +1426,8 @@ def cmd_webhook_create(args: argparse.Namespace, command: str) -> None:
 
 def cmd_webhook_list(args: argparse.Namespace, command: str) -> None:
     params: Dict[str, Any] = {}
+    if args.form_id:
+        params["formId"] = args.form_id
     if args.page is not None:
         params["page"] = args.page
     if args.limit is not None:
@@ -1380,7 +1449,12 @@ def cmd_webhook_list(args: argparse.Namespace, command: str) -> None:
             next_actions.append(_next_action(f"tally webhook events --id {first_id}", "View first webhook events"))
     if bool(data.get("hasMore")) and not args.all:
         next_page = int(data.get("page") or (args.page or 1)) + 1
-        next_actions.append(_next_action(f"tally webhook list --page {next_page}", "View next page of webhooks"))
+        pieces = [f"tally webhook list --page {next_page}"]
+        if args.limit is not None:
+            pieces.append(f"--limit {args.limit}")
+        if args.form_id:
+            pieces.append(f"--form-id {shlex.quote(args.form_id)}")
+        next_actions.append(_next_action(" ".join(pieces), "View next page of webhooks"))
 
     ok(
         command,
@@ -1394,6 +1468,35 @@ def cmd_webhook_list(args: argparse.Namespace, command: str) -> None:
             "allPages": data.get("allPages", False),
         },
         next_actions=next_actions,
+    )
+
+
+def cmd_webhook_update(args: argparse.Namespace, command: str) -> None:
+    if args.url is None and args.is_enabled is None and args.signing_secret_env is None:
+        raise CliError(
+            "No update fields provided",
+            fix="Use --url, --enable, --disable, or --signing-secret-env.",
+        )
+    secret = _get_signing_secret(args.signing_secret_env)
+    data = _paginate_by_page(method="GET", path="/webhooks", params={}, items_key="webhooks")
+    current = next((webhook for webhook in data["webhooks"] if webhook.get("id") == args.id), None)
+    if current is None:
+        raise CliError("Webhook not found", fix="Use tally webhook list --all to find the webhook ID.")
+    body = {key: current[key] for key in ("url", "eventTypes", "isEnabled")}
+    if args.url is not None:
+        body["url"] = args.url
+    if args.is_enabled is not None:
+        body["isEnabled"] = args.is_enabled
+    if secret is not None:
+        body["signingSecret"] = secret
+    updated, _ = _request_with_retry("PATCH", f"/webhooks/{args.id}", body=body)
+    ok(
+        command,
+        {"webhook": _redact_signing_secret(updated)},
+        next_actions=[
+            _next_action(f"tally webhook events --id {args.id}", "Inspect webhook delivery events"),
+            _next_action("tally webhook list", "List webhooks"),
+        ],
     )
 
 
@@ -1425,7 +1528,7 @@ def cmd_webhook_events(args: argparse.Namespace, command: str) -> None:
         data["pagesFetched"] = 1
         data["allPages"] = False
 
-    events = data.get("events", [])
+    events = _redact_signing_secret(data.get("events", []))
     next_actions: List[Dict[str, str]] = []
     if events:
         event_id = events[0].get("id")
@@ -1518,6 +1621,186 @@ def cmd_workspace_get(args: argparse.Namespace, command: str) -> None:
     )
 
 
+def cmd_workspace_create(args: argparse.Namespace, command: str) -> None:
+    workspace, _ = _request_with_retry("POST", "/workspaces", body={"name": args.name})
+    workspace_id = workspace.get("id", "<workspace-id>")
+    ok(
+        command,
+        {"workspace": workspace},
+        next_actions=[
+            _next_action(f"tally workspace get --id {workspace_id}", "Inspect the new workspace"),
+        ],
+    )
+
+
+def cmd_workspace_update(args: argparse.Namespace, command: str) -> None:
+    workspace, _ = _request_with_retry("PATCH", f"/workspaces/{args.id}", body={"name": args.name})
+    ok(
+        command,
+        {"workspace": workspace},
+        next_actions=[
+            _next_action(f"tally workspace get --id {args.id}", "Inspect the updated workspace"),
+        ],
+    )
+
+
+def cmd_workspace_delete(args: argparse.Namespace, command: str) -> None:
+    _request_with_retry("DELETE", f"/workspaces/{args.id}")
+    ok(
+        command,
+        {"deleted": True, "workspaceId": args.id},
+        next_actions=[_next_action("tally workspace list", "List remaining workspaces")],
+    )
+
+
+def cmd_analytics(args: argparse.Namespace, command: str) -> None:
+    data, _ = _request_with_retry(
+        "GET", f"/forms/{args.form_id}/analytics/{args.kind}", params={"period": args.period}
+    )
+    ok(
+        command,
+        {"formId": args.form_id, "period": args.period, "kind": args.kind, "data": data},
+        next_actions=[
+            _next_action(f"tally form get --id {args.form_id}", "Inspect this form"),
+        ],
+    )
+
+
+def cmd_folder_list(args: argparse.Namespace, command: str) -> None:
+    folders, _ = _request_with_retry("GET", f"/workspaces/{args.workspace_id}/folders")
+    ok(
+        command,
+        {"workspaceId": args.workspace_id, "folders": folders},
+        next_actions=[
+            _next_action(f"tally form list --workspace-id {args.workspace_id}", "List workspace forms"),
+        ],
+    )
+
+
+def cmd_folder_create(args: argparse.Namespace, command: str) -> None:
+    body = {"name": args.name}
+    if args.parent_id is not None:
+        body["parentId"] = args.parent_id
+    folder, _ = _request_with_retry("POST", f"/workspaces/{args.workspace_id}/folders", body=body)
+    ok(
+        command,
+        {"folder": folder},
+        next_actions=[
+            _next_action(f"tally folder list --workspace-id {args.workspace_id}", "List workspace folders"),
+        ],
+    )
+
+
+def cmd_folder_update(args: argparse.Namespace, command: str) -> None:
+    body: Dict[str, Any] = {}
+    if args.name is not None:
+        body["name"] = args.name
+    if args.to_workspace_id is not None:
+        body["workspaceId"] = args.to_workspace_id
+    if args.root or args.parent_id is not None:
+        body["parentId"] = None if args.root else args.parent_id
+    if not body:
+        raise CliError(
+            "No update fields provided",
+            fix="Use --name, --to-workspace-id, --parent-id, or --root.",
+        )
+    folder, _ = _request_with_retry(
+        "PATCH", f"/workspaces/{args.workspace_id}/folders/{args.id}", body=body
+    )
+    workspace_id = args.to_workspace_id if args.to_workspace_id is not None else args.workspace_id
+    ok(
+        command,
+        {"folder": folder},
+        next_actions=[
+            _next_action(f"tally folder list --workspace-id {workspace_id}", "List workspace folders"),
+        ],
+    )
+
+
+def cmd_folder_delete(args: argparse.Namespace, command: str) -> None:
+    _request_with_retry("DELETE", f"/workspaces/{args.workspace_id}/folders/{args.id}")
+    ok(
+        command,
+        {"deleted": True, "workspaceId": args.workspace_id, "folderId": args.id},
+        next_actions=[
+            _next_action(f"tally folder list --workspace-id {args.workspace_id}", "List remaining folders"),
+        ],
+    )
+
+
+def _organization_id(args: argparse.Namespace) -> str:
+    if args.org_id:
+        return args.org_id
+    user, _ = _request_with_retry("GET", "/users/me")
+    organization_id = user.get("organizationId")
+    if not organization_id:
+        raise CliError("Current user has no organizationId", fix="Provide --org-id explicitly.")
+    return organization_id
+
+
+def cmd_org_users(args: argparse.Namespace, command: str) -> None:
+    organization_id = _organization_id(args)
+    users, _ = _request_with_retry("GET", f"/organizations/{organization_id}/users")
+    ok(
+        command,
+        {"organizationId": organization_id, "users": users},
+        next_actions=[
+            _next_action(f"tally org invites --org-id {organization_id}", "List pending invitations"),
+        ],
+    )
+
+
+def cmd_org_invites(args: argparse.Namespace, command: str) -> None:
+    organization_id = _organization_id(args)
+    invites, _ = _request_with_retry("GET", f"/organizations/{organization_id}/invites")
+    ok(
+        command,
+        {"organizationId": organization_id, "invites": invites},
+        next_actions=[
+            _next_action(f"tally org users --org-id {organization_id}", "List organization users"),
+        ],
+    )
+
+
+def cmd_org_remove_user(args: argparse.Namespace, command: str) -> None:
+    organization_id = _organization_id(args)
+    _request_with_retry("DELETE", f"/organizations/{organization_id}/users/{args.user_id}")
+    ok(
+        command,
+        {"removed": True, "organizationId": organization_id, "userId": args.user_id},
+        next_actions=[
+            _next_action(f"tally org users --org-id {organization_id}", "List remaining organization users"),
+        ],
+    )
+
+
+def cmd_org_invite(args: argparse.Namespace, command: str) -> None:
+    organization_id = _organization_id(args)
+    invites, _ = _request_with_retry(
+        "POST", f"/organizations/{organization_id}/invites",
+        body={"workspaceIds": args.workspace_id, "emails": args.email},
+    )
+    ok(
+        command,
+        {"organizationId": organization_id, "invites": invites},
+        next_actions=[
+            _next_action(f"tally org invites --org-id {organization_id}", "Inspect pending invitations"),
+        ],
+    )
+
+
+def cmd_org_cancel_invite(args: argparse.Namespace, command: str) -> None:
+    organization_id = _organization_id(args)
+    _request_with_retry("DELETE", f"/organizations/{organization_id}/invites/{args.id}")
+    ok(
+        command,
+        {"cancelled": True, "organizationId": organization_id, "inviteId": args.id},
+        next_actions=[
+            _next_action(f"tally org invites --org-id {organization_id}", "List remaining invitations"),
+        ],
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="tally", description="Tally API CLI (agent-first JSON output)")
     subparsers = parser.add_subparsers(dest="group")
@@ -1545,6 +1828,8 @@ def build_parser() -> argparse.ArgumentParser:
     form_create = form_sub.add_parser("create", help="Create a form from blocks JSON")
     form_create.add_argument("--blocks-file", required=True)
     form_create.add_argument("--workspace-id")
+    form_create.add_argument("--folder-id")
+    form_create.add_argument("--template-id")
     form_create.add_argument("--status", choices=FORM_STATUSES)
     form_create.set_defaults(func=cmd_form_create)
 
@@ -1552,6 +1837,7 @@ def build_parser() -> argparse.ArgumentParser:
     form_create_simple.add_argument("--name", required=True)
     form_create_simple.add_argument("--fields", required=True)
     form_create_simple.add_argument("--workspace-id")
+    form_create_simple.add_argument("--folder-id")
     form_create_simple.add_argument("--status", choices=FORM_STATUSES, default="DRAFT")
     form_create_simple.set_defaults(func=cmd_form_create_simple)
 
@@ -1561,6 +1847,11 @@ def build_parser() -> argparse.ArgumentParser:
     form_update.add_argument("--status", choices=FORM_STATUSES)
     form_update.add_argument("--blocks-file")
     form_update.set_defaults(func=cmd_form_update)
+
+    form_save_draft = form_sub.add_parser("save-draft", help="Save draft blocks without publishing")
+    form_save_draft.add_argument("--id", required=True)
+    form_save_draft.add_argument("--blocks-file", required=True)
+    form_save_draft.set_defaults(func=cmd_form_save_draft)
 
     form_delete = form_sub.add_parser("delete", help="Delete form")
     form_delete.add_argument("--id", required=True)
@@ -1617,10 +1908,20 @@ def build_parser() -> argparse.ArgumentParser:
     webhook_create.set_defaults(func=cmd_webhook_create)
 
     webhook_list = webhook_sub.add_parser("list", help="List webhooks")
+    webhook_list.add_argument("--form-id")
     webhook_list.add_argument("--page", type=int)
     webhook_list.add_argument("--limit", type=int)
     webhook_list.add_argument("--all", action="store_true", help=f"Auto-paginate up to {MAX_ALL_PAGES} pages")
     webhook_list.set_defaults(func=cmd_webhook_list)
+
+    webhook_update = webhook_sub.add_parser("update", help="Update webhook URL, enabled state, or signing secret")
+    webhook_update.add_argument("--id", required=True)
+    webhook_update.add_argument("--url")
+    webhook_enabled = webhook_update.add_mutually_exclusive_group()
+    webhook_enabled.add_argument("--enable", dest="is_enabled", action="store_true")
+    webhook_enabled.add_argument("--disable", dest="is_enabled", action="store_false")
+    webhook_update.add_argument("--signing-secret-env")
+    webhook_update.set_defaults(func=cmd_webhook_update, is_enabled=None)
 
     webhook_delete = webhook_sub.add_parser("delete", help="Delete webhook")
     webhook_delete.add_argument("--id", required=True)
@@ -1648,6 +1949,82 @@ def build_parser() -> argparse.ArgumentParser:
     workspace_get = workspace_sub.add_parser("get", help="Get workspace")
     workspace_get.add_argument("--id", required=True)
     workspace_get.set_defaults(func=cmd_workspace_get)
+
+    workspace_create = workspace_sub.add_parser("create", help="Create workspace (Pro plan)")
+    workspace_create.add_argument("--name", required=True)
+    workspace_create.set_defaults(func=cmd_workspace_create)
+
+    workspace_update = workspace_sub.add_parser("update", help="Rename workspace")
+    workspace_update.add_argument("--id", required=True)
+    workspace_update.add_argument("--name", required=True)
+    workspace_update.set_defaults(func=cmd_workspace_update)
+
+    workspace_delete = workspace_sub.add_parser("delete", help="Move workspace and its forms to trash")
+    workspace_delete.add_argument("--id", required=True)
+    workspace_delete.set_defaults(func=cmd_workspace_delete)
+
+    analytics = subparsers.add_parser("analytics", help="Form analytics")
+    analytics_sub = analytics.add_subparsers(dest="kind")
+    for kind in ("metrics", "visits", "submissions", "dimensions", "drop-off"):
+        analytics_kind = analytics_sub.add_parser(kind, help=f"Get form {kind} analytics")
+        analytics_kind.add_argument("--form-id", required=True)
+        analytics_kind.add_argument("--period", choices=ANALYTICS_PERIODS, default="30d")
+        analytics_kind.set_defaults(func=cmd_analytics)
+
+    folder = subparsers.add_parser("folder", help="Workspace folders (Pro plan)")
+    folder_sub = folder.add_subparsers(dest="action")
+
+    folder_list = folder_sub.add_parser("list", help="List workspace folders")
+    folder_list.add_argument("--workspace-id", required=True)
+    folder_list.set_defaults(func=cmd_folder_list)
+
+    folder_create = folder_sub.add_parser("create", help="Create workspace folder")
+    folder_create.add_argument("--workspace-id", required=True)
+    folder_create.add_argument("--name", required=True)
+    folder_create.add_argument("--parent-id")
+    folder_create.set_defaults(func=cmd_folder_create)
+
+    folder_update = folder_sub.add_parser("update", help="Rename or move folder")
+    folder_update.add_argument("--workspace-id", required=True)
+    folder_update.add_argument("--id", required=True)
+    folder_update.add_argument("--name")
+    folder_update.add_argument("--to-workspace-id")
+    folder_parent = folder_update.add_mutually_exclusive_group()
+    folder_parent.add_argument("--parent-id")
+    folder_parent.add_argument("--root", action="store_true", help="Move folder to the workspace root")
+    folder_update.set_defaults(func=cmd_folder_update)
+
+    folder_delete = folder_sub.add_parser("delete", help="Delete folder subtree and trash its forms")
+    folder_delete.add_argument("--workspace-id", required=True)
+    folder_delete.add_argument("--id", required=True)
+    folder_delete.set_defaults(func=cmd_folder_delete)
+
+    org = subparsers.add_parser("org", help="Organization users and invitations")
+    org_sub = org.add_subparsers(dest="action")
+
+    org_users = org_sub.add_parser("users", help="List organization users")
+    org_users.add_argument("--org-id", help="Skip lookup via the current user")
+    org_users.set_defaults(func=cmd_org_users)
+
+    org_invites = org_sub.add_parser("invites", help="List organization invitations")
+    org_invites.add_argument("--org-id", help="Skip lookup via the current user")
+    org_invites.set_defaults(func=cmd_org_invites)
+
+    org_remove_user = org_sub.add_parser("remove-user", help="Remove user from organization")
+    org_remove_user.add_argument("--org-id", help="Skip lookup via the current user")
+    org_remove_user.add_argument("--user-id", required=True)
+    org_remove_user.set_defaults(func=cmd_org_remove_user)
+
+    org_invite = org_sub.add_parser("invite", help="Send organization invitation emails")
+    org_invite.add_argument("--org-id", help="Skip lookup via the current user")
+    org_invite.add_argument("--email", action="append", required=True)
+    org_invite.add_argument("--workspace-id", action="append", required=True)
+    org_invite.set_defaults(func=cmd_org_invite)
+
+    org_cancel_invite = org_sub.add_parser("cancel-invite", help="Cancel organization invitation")
+    org_cancel_invite.add_argument("--org-id", help="Skip lookup via the current user")
+    org_cancel_invite.add_argument("--id", required=True)
+    org_cancel_invite.set_defaults(func=cmd_org_cancel_invite)
 
     return parser
 
